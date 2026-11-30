@@ -1364,24 +1364,41 @@ Grafana sends grouped webhook payloads containing an `alerts[]` array. Each aler
 
 Aurora processes each alert in the array individually:
 
-- **Firing** (`status: "firing"`): Processed independently per fingerprint. AlertCorrelator
-  checks whether the alert matches an existing open incident (by fingerprint, service
-  similarity, and time proximity, selecting the newest by `started_at DESC`). If a match
-  is found the alert is attached to that incident; otherwise a new incident is created
-  and RCA is triggered.
-- **Resolved** (`status: "resolved"`): Matches the original incident by fingerprint and
-  attaches the resolution as a correlated alert. No new incident or RCA is created.
+- **Firing** (`status: "firing"`): The fingerprint and UTC-normalized `startsAt`
+  identify one firing episode. Repeat deliveries refresh the existing incident's
+  alert evidence without scheduling another summary or RCA, even after analysis
+  finishes. Concurrent deliveries use the database uniqueness constraint to allow
+  only the first insert to schedule work. New episodes go through the existing
+  correlation policy before creating an incident and RCA.
+- **Resolved** (`status: "resolved"`): Matches the original firing episode and
+  attaches the resolution as a correlated alert. A delayed recovery cannot attach
+  to a newer episode of the same fingerprint. Legacy recoveries without a usable
+  `startsAt` retain the latest-fingerprint fallback. No new incident or RCA is created.
 
 **Key behaviors:**
 
 | Scenario | Behavior |
 |----------|----------|
-| Single alert fires then resolves | Matched by fingerprint, resolution grouped with original incident |
+| Single alert fires then resolves | Matched by fingerprint and start time, resolution grouped with original incident |
+| Same firing notification repeats | Evidence refreshed; no additional summary, RCA session, or automatic investigation |
 | Multiple alerts in one webhook | Each fingerprint is processed independently; correlated alerts attach to an existing incident, uncorrelated ones create a new incident and RCA |
 | Partial resolution (some firing, some resolved) | Each alert handled independently by its status |
-| Same alert re-fires weeks later | New incident created; resolution matches newest by `started_at DESC` |
+| Same alert re-fires with a new `startsAt` | Treated as a new episode and evaluated by the correlation policy |
 | No matching incident for resolution | Logged and skipped; alert still persisted in `grafana_alerts` |
 | Labels change mid-incident | Fingerprint changes, so resolution won't match (labels shouldn't change mid-incident) |
+| Missing fingerprint or timezone-qualified `startsAt` on a firing alert | Raw webhook stored and warning logged; automatic investigation skipped |
+
+Existing primary incidents from before this change are recognized by fingerprint and
+`alert_fired_at`, so a continuing firing episode does not start another RCA after
+upgrade. Startup widens `incidents.source_alert_id` and
+`incident_alerts.source_alert_id` from integer to bigint to store episode IDs;
+existing IDs and incident history are preserved. The first upgrade takes database
+table locks while widening these columns.
+
+Automatic scheduling is attempted once per episode. If a worker stops after
+committing the incident but before queuing its RCA, or scheduling is rate-limited,
+repeat webhooks do not retry it. Use the incident's manual investigation retry
+to run it again; manual retries are unaffected by webhook deduplication.
 
 ---
 

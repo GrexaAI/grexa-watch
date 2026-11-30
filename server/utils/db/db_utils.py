@@ -806,7 +806,7 @@ def initialize_tables():
                          user_id VARCHAR(255) NOT NULL,
                          org_id VARCHAR(255),
                          source_type VARCHAR(20) NOT NULL,
-                         source_alert_id INTEGER NOT NULL,
+                         source_alert_id BIGINT NOT NULL,
                          status VARCHAR(20) NOT NULL DEFAULT 'investigating',
                          severity VARCHAR(20),
                          alert_title TEXT,
@@ -843,7 +843,7 @@ def initialize_tables():
                         org_id VARCHAR(255),
                         incident_id UUID NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
                         source_type VARCHAR(20) NOT NULL,
-                        source_alert_id INTEGER NOT NULL,
+                        source_alert_id BIGINT NOT NULL,
                         alert_title TEXT,
                         alert_service TEXT,
                         alert_severity VARCHAR(20),
@@ -3439,6 +3439,31 @@ def initialize_tables():
             except Exception as e:
                 conn.rollback()
                 logging.warning(f"Migration for postmortem columns: {e}")
+
+            # Grafana episode IDs retain the existing source-id uniqueness gate,
+            # but use a JS-safe 52-bit hash rather than the old signed CRC32.
+            # Skip the ALTER on later starts so normal boots take no table lock.
+            try:
+                cursor.execute("""
+                    DO $$ BEGIN
+                        IF EXISTS (SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = current_schema() AND table_name = 'incidents'
+                              AND column_name = 'source_alert_id' AND data_type = 'integer') THEN
+                            ALTER TABLE incidents ALTER COLUMN source_alert_id TYPE BIGINT;
+                        END IF;
+                        IF EXISTS (SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = current_schema() AND table_name = 'incident_alerts'
+                              AND column_name = 'source_alert_id' AND data_type = 'integer') THEN
+                            ALTER TABLE incident_alerts ALTER COLUMN source_alert_id TYPE BIGINT;
+                        END IF;
+                    END $$;
+                """)
+                conn.commit()
+                logging.info("Source alert IDs support Grafana firing episodes.")
+            except Exception:
+                conn.rollback()
+                logging.exception("Failed to migrate source alert IDs for Grafana firing episodes")
+                raise
 
             # Migration: Add resolved_at, alert_fired_at, and investigation_started_at
             # columns to incidents table.

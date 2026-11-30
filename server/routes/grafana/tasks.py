@@ -21,6 +21,7 @@ from celery_config import celery_app
 from chat.background.rca_prompt_builder import build_rca_prompt
 from services.correlation.alert_correlator import AlertCorrelator
 from services.correlation import apply_correlation_outcome
+from connectors.grafana_connector.episodes import episode_identity
 
 logger = logging.getLogger(__name__)
 
@@ -228,31 +229,22 @@ def process_grafana_alert(
                         if not individual_alerts:
                             logger.info("[GRAFANA][ALERT] No alerts array in payload for user %s, skipping incident creation", user_id)
                             return
-                        for alert_idx, single_alert in enumerate(individual_alerts):
+                        for single_alert in individual_alerts:
                             alert_payload = _merge_alert_into_payload(payload, single_alert)
                             fingerprint = single_alert.get("fingerprint")
 
-                            # Parse this alert's fire time so each incident gets its own
-                            # MTTD measurement (multi-alert webhooks must not share one).
-                            alert_fired_at = None
                             starts_at = single_alert.get("startsAt") or payload.get("startsAt")
-                            if starts_at:
-                                try:
-                                    alert_fired_at = datetime.fromisoformat(
-                                        str(starts_at).replace("Z", "+00:00")
-                                    )
-                                except (ValueError, TypeError):
-                                    logger.debug(
-                                        "[GRAFANA][ALERT] Could not parse startsAt=%r for fp=%s; leaving alert_fired_at=None",
-                                        starts_at, fingerprint,
-                                    )
-                            # source_alert_id is INTEGER; CRC32 the hex fingerprint to a signed 32-bit int.
-                            # fingerprint is Optional — guard against None so we don't crash on malformed payloads.
-                            if fingerprint:
-                                crc = zlib.crc32(fingerprint.encode())
-                                per_alert_source_id = crc - (1 << 32) if crc >= (1 << 31) else crc
+                            episode = episode_identity(fingerprint, starts_at)
+                            if episode:
+                                per_alert_source_id, episode_start, alert_fired_at = episode
                             else:
+                                episode_start = None
+                                alert_fired_at = None
+                                # Legacy resolution payloads may omit startsAt.
                                 per_alert_source_id = None
+                                if isinstance(fingerprint, str) and fingerprint:
+                                    crc = zlib.crc32(fingerprint.encode())
+                                    per_alert_source_id = crc - (1 << 32) if crc >= (1 << 31) else crc
 
                             per_alert_title = (
                                 alert_payload.get("commonLabels", {}).get("alertname")
@@ -267,10 +259,14 @@ def process_grafana_alert(
                                 if fingerprint:
                                     cursor.execute(
                                         """SELECT id FROM incidents
-                                           WHERE user_id = %s AND source_type = 'grafana'
+                                           WHERE org_id = %s AND user_id = %s AND source_type = 'grafana'
                                              AND alert_metadata::jsonb ->> 'fingerprint' = %s
+                                             AND (%s IS NULL OR
+                                                  (source_alert_id = %s AND alert_metadata::jsonb ->> 'episodeStartedAt' = %s)
+                                                  OR alert_fired_at = %s)
                                            ORDER BY started_at DESC LIMIT 1""",
-                                        (user_id, fingerprint),
+                                        (org_id, user_id, fingerprint, episode_start, per_alert_source_id, episode_start,
+                                         alert_fired_at if episode else None),
                                     )
                                     row = cursor.fetchone()
                                     if row:
@@ -285,10 +281,11 @@ def process_grafana_alert(
                                         cursor.execute(
                                             """SELECT ia.incident_id FROM incident_alerts ia
                                                JOIN incidents i ON i.id = ia.incident_id
-                                               WHERE ia.user_id = %s AND ia.source_type = 'grafana'
+                                               WHERE ia.org_id = %s AND ia.user_id = %s AND ia.source_type = 'grafana'
                                                  AND ia.alert_metadata::jsonb ->> 'fingerprint' = %s
+                                                 AND (%s IS NULL OR ia.alert_metadata::jsonb ->> 'episodeStartedAt' = %s)
                                                ORDER BY ia.received_at DESC LIMIT 1""",
-                                            (user_id, fingerprint),
+                                            (org_id, user_id, fingerprint, episode_start, episode_start),
                                         )
                                         row = cursor.fetchone()
                                         if row:
@@ -305,7 +302,8 @@ def process_grafana_alert(
                                             user_id, org_id, original_incident_id, "grafana", per_alert_source_id,
                                             per_alert_title, _extract_service(alert_payload),
                                             _extract_severity(alert_payload), "resolved_webhook", 1.0,
-                                            json.dumps({"resolved_webhook": True, "fingerprint": fingerprint}),
+                                            json.dumps({"resolved_webhook": True, "fingerprint": fingerprint,
+                                                        "episodeStartedAt": episode_start}),
                                         ),
                                     )
                                     conn.commit()
@@ -325,6 +323,13 @@ def process_grafana_alert(
                                 logger.info(
                                     "[GRAFANA][ALERT] skip_rca=True (auto-connect webhook), skipping incident creation for user %s (fp=%s)",
                                     user_id, fingerprint,
+                                )
+                                continue
+
+                            if not episode:
+                                logger.warning(
+                                    "[GRAFANA][ALERT] Missing valid fingerprint/startsAt; raw alert stored, skipping automatic RCA for user %s",
+                                    user_id,
                                 )
                                 continue
 
@@ -371,9 +376,61 @@ def process_grafana_alert(
                                 alert_metadata["silenceUrl"] = alert_payload["silenceURL"]
                             if fingerprint:
                                 alert_metadata["fingerprint"] = fingerprint
+                            alert_metadata["episodeStartedAt"] = episode_start
+                            alert_metadata["grafanaAlertId"] = alert_id
+                            alert_metadata["lastSeenAt"] = received_at.isoformat()
                             per_alert_rule_uid = single_alert.get("ruleUID") or single_alert.get("ruleUid")
                             if per_alert_rule_uid:
                                 alert_metadata["ruleUID"] = per_alert_rule_uid
+
+                            # Durable episode lookup, independent of incident analysis status,
+                            # correlation time windows, and recurrence mode. Repeats only
+                            # refresh evidence; they must not enqueue summary/RCA work.
+                            cursor.execute(
+                                """SELECT id FROM incidents
+                                   WHERE org_id = %s AND user_id = %s AND source_type = 'grafana'
+                                     AND alert_metadata::jsonb ->> 'fingerprint' = %s
+                                     AND ((source_alert_id = %s AND alert_metadata::jsonb ->> 'episodeStartedAt' = %s)
+                                          OR alert_fired_at = %s)
+                                   ORDER BY started_at DESC LIMIT 1""",
+                                (org_id, user_id, fingerprint, per_alert_source_id, episode_start,
+                                 alert_fired_at),
+                            )
+                            prior = cursor.fetchone()
+                            if not prior:
+                                cursor.execute(
+                                    """SELECT incident_id FROM incident_alerts
+                                       WHERE org_id = %s AND user_id = %s AND source_type = 'grafana'
+                                         AND source_alert_id = %s
+                                         AND alert_metadata::jsonb ->> 'fingerprint' = %s
+                                         AND alert_metadata::jsonb ->> 'episodeStartedAt' = %s
+                                       ORDER BY received_at DESC LIMIT 1""",
+                                    (org_id, user_id, per_alert_source_id, fingerprint, episode_start),
+                                )
+                                prior = cursor.fetchone()
+                            if prior:
+                                cursor.execute(
+                                    """UPDATE incidents SET updated_at = CURRENT_TIMESTAMP,
+                                       alert_metadata = CASE
+                                         WHEN alert_metadata::jsonb ->> 'fingerprint' = %s AND
+                                              (alert_metadata::jsonb ->> 'episodeStartedAt' = %s OR alert_fired_at = %s)
+                                         THEN COALESCE(alert_metadata, '{}'::jsonb) || %s::jsonb
+                                         ELSE alert_metadata END
+                                       WHERE id = %s AND org_id = %s AND user_id = %s""",
+                                    (fingerprint, episode_start, alert_fired_at,
+                                     json.dumps(alert_metadata), prior[0], org_id, user_id),
+                                )
+                                cursor.execute(
+                                    """UPDATE incident_alerts SET alert_metadata =
+                                       COALESCE(alert_metadata, '{}'::jsonb) || %s::jsonb
+                                       WHERE incident_id = %s AND org_id = %s AND user_id = %s
+                                         AND source_type = 'grafana' AND source_alert_id = %s
+                                         AND correlation_strategy != 'resolved_webhook'""",
+                                    (json.dumps(alert_metadata), prior[0], org_id, user_id, per_alert_source_id),
+                                )
+                                conn.commit()
+                                logger.info("[GRAFANA][ALERT] Refreshed firing episode on incident %s; no new RCA", prior[0])
+                                continue
 
                             # Try to correlate with an existing open incident (time/similarity/topology based)
                             correlation_result = None
@@ -423,10 +480,10 @@ def process_grafana_alert(
                                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                                    ON CONFLICT (org_id, source_type, source_alert_id, user_id) DO UPDATE
                                    SET updated_at = CURRENT_TIMESTAMP,
-                                       started_at = CASE WHEN incidents.status != 'analyzed'
-                                           THEN EXCLUDED.started_at ELSE incidents.started_at END,
-                                       alert_metadata = EXCLUDED.alert_metadata,
+                                       alert_metadata = COALESCE(incidents.alert_metadata, '{}'::jsonb) || EXCLUDED.alert_metadata,
                                        alert_fired_at = COALESCE(EXCLUDED.alert_fired_at, incidents.alert_fired_at)
+                                   WHERE incidents.alert_metadata::jsonb ->> 'fingerprint' = EXCLUDED.alert_metadata::jsonb ->> 'fingerprint'
+                                     AND incidents.alert_metadata::jsonb ->> 'episodeStartedAt' = EXCLUDED.alert_metadata::jsonb ->> 'episodeStartedAt'
                                    RETURNING id, (xmax = 0) AS inserted""",
                                 (user_id, org_id, "grafana", per_alert_source_id, per_alert_title, service,
                                  severity, "investigating", received_at, json.dumps(alert_metadata), alert_fired_at),
@@ -435,6 +492,15 @@ def process_grafana_alert(
                             incident_id = incident_row[0] if incident_row else None
                             incident_was_inserted = bool(incident_row[1]) if incident_row else False
                             conn.commit()
+
+                            # ON CONFLICT serializes concurrent first deliveries. Only
+                            # the transaction that inserted the episode may schedule work.
+                            if not incident_was_inserted:
+                                if incident_id:
+                                    logger.info("[GRAFANA][ALERT] Episode already claimed (incident=%s); skipping summary/RCA", incident_id)
+                                else:
+                                    logger.error("[GRAFANA][ALERT] Episode source ID collision; raw alert stored, skipping automatic RCA")
+                                continue
 
                             # Record lifecycle event only on actual inserts so re-deliveries
                             # don't append duplicate 'created' rows. Wrap in a savepoint so a
