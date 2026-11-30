@@ -133,7 +133,7 @@ def _handle_message(data: dict):
                 if app_client:
                     app_client.send_message(
                         space_name=space_name,
-                        text=f"I don't recognize your account. You need to be a registered Aurora user with an admin or editor role to interact with me.",
+                        text="I don't recognize your account. You need to be a registered Watch user with an admin or editor role to interact with me.",
                         thread_key=thread_key,
                     )
                 return jsonify({})
