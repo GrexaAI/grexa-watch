@@ -28,6 +28,19 @@ jobs:
 
   pre-checks:
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_DB: grafana_episode_test
+          POSTGRES_PASSWORD: episode-test-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -42,4 +55,6 @@ jobs:
 
       - name: Run all tests
         working-directory: server
+        env:
+          GRAFANA_TEST_DSN: postgresql://postgres:episode-test-only@localhost:5432/grafana_episode_test
         run: python -m pytest tests/ -v

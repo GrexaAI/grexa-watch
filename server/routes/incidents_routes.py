@@ -549,21 +549,22 @@ def get_incident(user_id, incident_id: str):
                             hash_for_log(source_alert_id),
                         )
                 elif source_type == "grafana":
-                    # source_alert_id is grafana_alerts.id * 100 + alert_index.
-                    # Recover the row id by integer-dividing by 100.
-                    # Direct lookup first, fingerprint fallback for legacy CRC32 records.
+                    # Episode IDs are independent of delivery rows. New incidents
+                    # keep the exact raw webhook row in metadata; retain legacy
+                    # encoded-id and fingerprint lookups for older incidents.
+                    grafana_row_id = incident.get("alert", {}).get("metadata", {}).get("grafanaAlertId")
                     try:
-                        alert_id_int = int(source_alert_id) // 100
+                        alert_id_int = int(grafana_row_id) if grafana_row_id is not None else int(source_alert_id) // 100
                         cursor.execute(
-                            "SELECT payload FROM grafana_alerts WHERE id = %s AND user_id = %s",
-                            (alert_id_int, user_id),
+                            "SELECT payload FROM grafana_alerts WHERE id = %s AND user_id = %s AND org_id = %s",
+                            (alert_id_int, user_id, org_id),
                         )
                         alert_row = cursor.fetchone()
                         if alert_row and alert_row[0] is not None:
                             raw_payload = alert_row[0]
                     except (ValueError, TypeError):
                         pass
-                    if not raw_payload:
+                    if not raw_payload and grafana_row_id is None:
                         fingerprint = (
                             incident.get("alert", {}).get("metadata", {}).get("fingerprint")
                         )
